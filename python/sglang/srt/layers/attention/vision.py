@@ -1451,12 +1451,14 @@ class VisionAttention(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         forward_metadata: Optional[VisionAttentionMetadata] = None,
         full_attn: bool = True,
+        apply_proj: bool = True,
         **kwargs,
     ) -> torch.Tensor:
         r"""
         Args:
             x: [b, s, embed_dim]
             cu_seqlens: [b]
+            apply_proj: if False, return the attention output before ``proj``
         Returns:
              [s, b, head * head_size]
         """
@@ -1618,6 +1620,10 @@ class VisionAttention(nn.Module):
         )
 
         assert output.dim() == 3, output.shape
+
+        if not apply_proj:
+            # [b * s, h, head_size] --> [b, s, h * head_size]
+            return output.reshape(bsz, s, -1)
 
         if self.use_qkv_parallel:
             # [b * s, h, head_size] --> [b, s, h * head_size]
