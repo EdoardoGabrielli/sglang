@@ -11,6 +11,7 @@ from sglang.kernels.ops.attention.rope import apply_rope_inplace
 from sglang.kernels.ops.gemm import dual_gemm_swiglu, linear_add_rmsnorm
 from sglang.kernels.ops.gemm.deepgemm_fused_linear import fused_linear_supported
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
     STRIDED_QKV_BACKENDS,
     VisionAttention,
@@ -35,11 +36,11 @@ def _use_fused_linears(args) -> bool:
     )
 
 
-def _use_jit_rope() -> bool:
+def _use_cuda_kernels() -> bool:
     return (
         is_cuda()
-        and torch.get_default_dtype() in (torch.bfloat16, torch.float16)
-        # On-policy RL must match the trainer's torch rotary rounding bit for bit.
+        and torch.get_default_dtype() == torch.bfloat16
+        # On-policy RL must match the trainer's torch rounding bit for bit.
         and get_exec().deterministic.rl_on_policy_target is None
     )
 
@@ -175,23 +176,29 @@ class Attention(VisionAttention):
 
 
 class MLP(nn.Module):
-    def __init__(self, args):
+    def __init__(self, args, cuda_kernels: bool):
         super().__init__()
         self.w1 = nn.Linear(args.vision_dim, 2 * args.vision_inter_dim, bias=False)
         self.w2 = nn.Linear(args.vision_inter_dim, args.vision_dim, bias=False)
+        # Rounds once after the FP32 product, as the fused path does; the reference
+        # also rounds silu(gate).
+        self.act = SiluAndMul() if cuda_kernels else None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.w1(x).chunk(2, dim=-1)
+        x = self.w1(x)
+        if self.act is not None:
+            return self.w2(self.act(x))
+        gate, up = x.chunk(2, dim=-1)
         return self.w2(F.silu(gate) * up)
 
 
 class Block(nn.Module):
-    def __init__(self, args, norm_weight_dtype: torch.dtype, jit_rope: bool):
+    def __init__(self, args, norm_weight_dtype: torch.dtype, cuda_kernels: bool):
         super().__init__()
         self.norm1 = _rms_norm(args.vision_dim, norm_weight_dtype)
-        self.attn = Attention(args, jit_rope=jit_rope)
+        self.attn = Attention(args, jit_rope=cuda_kernels)
         self.norm2 = _rms_norm(args.vision_dim, norm_weight_dtype)
-        self.mlp = MLP(args)
+        self.mlp = MLP(args, cuda_kernels=cuda_kernels)
 
     def forward(
         self,
@@ -228,6 +235,18 @@ class Block(nn.Module):
             residual=residual,
         )
 
+    def forward_residual(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        rope: tuple[torch.Tensor, torch.Tensor],
+        metadata: VisionAttentionMetadata,
+        next_norm: RMSNorm,
+    ) -> torch.Tensor:
+        """``forward_fused`` with plain linears: each norm adds the sublayer output into ``residual``."""
+        x, residual = self.norm2(self.attn(x, rope, metadata), residual)
+        return next_norm(self.mlp(x), residual)[0]
+
 
 class ViT(nn.Module):
     """DeepSeek ViT: full bidirectional attention within each image, with 2D RoPE."""
@@ -237,16 +256,16 @@ class ViT(nn.Module):
         self.rope_dim = args.vision_dim // args.vision_n_heads // 2
         self.rope_theta = args.vision_rope_theta
         self.patch_embed = PatchEmbed(args)
-        self.use_fused_linears = _use_fused_linears(args)
+        self.use_cuda_kernels = _use_cuda_kernels()
+        self.use_fused_linears = self.use_cuda_kernels and _use_fused_linears(args)
         if self.use_fused_linears:
             print_info_once("DeepSeek-V4.1 ViT uses the DeepGEMM fused linears.")
-        self.use_jit_rope = _use_jit_rope()
         self.max_packed_patches = _max_packed_patches()
-        # The fused linears read BF16 norm weights, which is what the checkpoint stores.
-        norm_weight_dtype = torch.bfloat16 if self.use_fused_linears else torch.float32
+        # The kernels read BF16 norm weights, which is what the checkpoint stores.
+        norm_weight_dtype = torch.bfloat16 if self.use_cuda_kernels else torch.float32
         self.blocks = nn.ModuleList(
             [
-                Block(args, norm_weight_dtype, jit_rope=self.use_jit_rope)
+                Block(args, norm_weight_dtype, cuda_kernels=self.use_cuda_kernels)
                 for _ in range(args.vision_n_layers)
             ]
         )
@@ -265,8 +284,8 @@ class ViT(nn.Module):
             x.device,
             max_seqlen=max(seq_lens),
         )
-        if self.use_fused_linears:
-            return self._forward_fused(x, rope, metadata)
+        if self.use_cuda_kernels:
+            return self._forward_residual(x, rope, metadata)
         for block in self.blocks:
             x = block(x, rope, metadata)
         return self.norm(x)
@@ -278,7 +297,7 @@ class ViT(nn.Module):
         cos_sin_cache = get_vision_cos_sin_cache(
             grids, self.rope_dim, self.rope_theta, device
         )
-        if self.use_jit_rope:
+        if self.use_cuda_kernels:
             positions = torch.arange(
                 cos_sin_cache.shape[0], dtype=torch.int32, device=device
             )
@@ -286,18 +305,21 @@ class ViT(nn.Module):
         cos, sin = cos_sin_cache.unsqueeze(1).chunk(2, dim=-1)
         return cos, sin
 
-    def _forward_fused(
+    def _forward_residual(
         self,
         residual: torch.Tensor,
         rope: tuple[torch.Tensor, torch.Tensor],
         metadata: VisionAttentionMetadata,
     ) -> torch.Tensor:
-        """Each block's last linear also applies the next norm, ending with ``self.norm``."""
+        """Each block ends with the next norm, the last with ``self.norm``."""
         x = self.blocks[0].norm1(residual)
         last = len(self.blocks) - 1
         for i, block in enumerate(self.blocks):
             next_norm = self.blocks[i + 1].norm1 if i < last else self.norm
-            x = block.forward_fused(x, residual, rope, metadata, next_norm.weight)
+            if self.use_fused_linears:
+                x = block.forward_fused(x, residual, rope, metadata, next_norm.weight)
+            else:
+                x = block.forward_residual(x, residual, rope, metadata, next_norm)
         return x
 
 

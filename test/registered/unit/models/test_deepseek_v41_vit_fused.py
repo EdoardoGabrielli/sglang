@@ -84,18 +84,20 @@ class TestDeepseekV41ViTFused(CustomTestCase):
         self.assertGreater(cosine.min().item(), 0.999)
         torch.testing.assert_close(actual, expected, rtol=5e-2, atol=5e-2)
 
-    def test_jit_rope_tower_matches_torch_rope_tower(self):
+    def test_cuda_kernel_tower_matches_torch_tower(self):
         """The JIT kernel rotates q and k in place inside the packed QKV output,
-        pairing each head's two halves; v in the same buffer must stay as projected."""
-        jit, plain, actual, expected = self._compare(
+        pairing each head's two halves; v in the same buffer must stay as projected.
+        The norms add each sublayer's output into the residual stream."""
+        fast, plain, actual, expected = self._compare(
             fast_flags={"_use_fused_linears": False},
-            plain_flags={"_use_fused_linears": False, "_use_jit_rope": False},
+            plain_flags={"_use_fused_linears": False, "_use_cuda_kernels": False},
         )
-        self.assertTrue(jit.use_jit_rope)
-        self.assertFalse(plain.use_jit_rope)
+        self.assertTrue(fast.use_cuda_kernels)
+        self.assertFalse(plain.use_cuda_kernels)
         cosine = torch.nn.functional.cosine_similarity(actual, expected, dim=-1)
         self.assertGreater(cosine.min().item(), 0.9999)
-        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+        # SiluAndMul rounds once; the torch MLP also rounds silu(gate).
+        torch.testing.assert_close(actual, expected, rtol=5e-2, atol=5e-2)
 
     def test_packed_images_match_one_image_per_call(self):
         """Packed images must not attend to each other and each keeps its own 2D RoPE
