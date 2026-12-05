@@ -6,17 +6,19 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.attention.rope import apply_rope_inplace
 from sglang.kernels.ops.gemm import dual_gemm_swiglu, linear_add_rmsnorm
 from sglang.kernels.ops.gemm.deepgemm_fused_linear import fused_linear_supported
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.vision import (
+    STRIDED_QKV_BACKENDS,
     VisionAttention,
     VisionAttentionMetadata,
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import print_info_once
+from sglang.srt.utils import is_cuda, print_info_once
 
 
 def _use_fused_linears(args) -> bool:
@@ -32,10 +34,23 @@ def _use_fused_linears(args) -> bool:
     )
 
 
+def _use_jit_rope() -> bool:
+    return (
+        is_cuda()
+        and torch.get_default_dtype() in (torch.bfloat16, torch.float16)
+        # On-policy RL must match the trainer's torch rotary rounding bit for bit.
+        and get_exec().deterministic.rl_on_policy_target is None
+    )
+
+
 def _rms_norm(dim: int, weight_dtype: torch.dtype) -> RMSNorm:
-    # The CUDA rmsnorm kernels do not take an fp32 weight with a bf16 input; the
-    # native path also keeps the same arithmetic when the weight is bf16.
-    return RMSNorm(dim, eps=1e-6, weight_dtype=weight_dtype, force_native=True)
+    # The CUDA rmsnorm kernels do not take an fp32 weight with a bf16 input.
+    return RMSNorm(
+        dim,
+        eps=1e-6,
+        weight_dtype=weight_dtype,
+        force_native=weight_dtype == torch.float32,
+    )
 
 
 @lru_cache(8)
@@ -46,6 +61,13 @@ def get_vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float):
     freqs = torch.stack([hpos, wpos], dim=-1).reshape(-1, 2, 1).float() * inv_freq
     freqs = freqs.flatten(1)
     return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
+
+
+@lru_cache(8)
+def get_vision_cos_sin_cache(n_h: int, n_w: int, dim: int, theta: float):
+    """[n_h * n_w, 2 * dim] float32, cos then sin: the layout `apply_rope_inplace` reads."""
+    cos, sin = get_vision_cos_sin(n_h, n_w, dim, theta)
+    return torch.cat([cos, sin], dim=-1).squeeze(1)
 
 
 def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -69,22 +91,34 @@ def apply_vision_rotary(q, k, position_embeddings, x_shape):
     return apply_rotary(q, cos, sin), apply_rotary(k, cos, sin)
 
 
+def apply_vision_rotary_inplace(q, k, position_embeddings, x_shape):
+    # Same pairing and FP32 math as `apply_vision_rotary`; q and k may be strided views.
+    cos_sin_cache, positions = position_embeddings
+    apply_rope_inplace(q, k, cos_sin_cache, positions, is_neox=True)
+    return q, k
+
+
 class Attention(VisionAttention):
-    def __init__(self, args):
+    def __init__(self, args, jit_rope: bool):
         super().__init__(
             embed_dim=args.vision_dim,
             num_heads=args.vision_n_heads,
             projection_size=args.vision_dim,
             use_qkv_parallel=True,
             use_data_parallel=True,
-            customized_position_embedding_applier=apply_vision_rotary,
+            customized_position_embedding_applier=(
+                apply_vision_rotary_inplace if jit_rope else apply_vision_rotary
+            ),
         )
+        if jit_rope:
+            # The in-place rotation leaves q, k and v as views of the QKV output, so
+            # a backend that takes strided inputs needs no copies.
+            self.pass_strided_qkv = self.qkv_backend_name in STRIDED_QKV_BACKENDS
 
     def forward(
         self,
         x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
+        rope: tuple[torch.Tensor, torch.Tensor],
         metadata: VisionAttentionMetadata,
         apply_proj: bool = True,
     ) -> torch.Tensor:
@@ -92,7 +126,7 @@ class Attention(VisionAttention):
             super()
             .forward(
                 x,
-                position_embeddings=(cos, sin),
+                position_embeddings=rope,
                 forward_metadata=metadata,
                 apply_proj=apply_proj,
             )
@@ -112,34 +146,32 @@ class MLP(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, args, norm_weight_dtype: torch.dtype):
+    def __init__(self, args, norm_weight_dtype: torch.dtype, jit_rope: bool):
         super().__init__()
         self.norm1 = _rms_norm(args.vision_dim, norm_weight_dtype)
-        self.attn = Attention(args)
+        self.attn = Attention(args, jit_rope=jit_rope)
         self.norm2 = _rms_norm(args.vision_dim, norm_weight_dtype)
         self.mlp = MLP(args)
 
     def forward(
         self,
         x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
+        rope: tuple[torch.Tensor, torch.Tensor],
         metadata: VisionAttentionMetadata,
     ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), cos, sin, metadata)
+        x = x + self.attn(self.norm1(x), rope, metadata)
         return x + self.mlp(self.norm2(x))
 
     def forward_fused(
         self,
         x: torch.Tensor,
         residual: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
+        rope: tuple[torch.Tensor, torch.Tensor],
         metadata: VisionAttentionMetadata,
         next_norm_weight: torch.Tensor,
     ) -> torch.Tensor:
         """Map this block's normed input to the next norm's output; updates ``residual`` in place."""
-        x = self.attn(x, cos, sin, metadata, apply_proj=False)
+        x = self.attn(x, rope, metadata, apply_proj=False)
         x = linear_add_rmsnorm(
             x=x,
             weight=self.attn.proj.weight,
@@ -168,17 +200,20 @@ class ViT(nn.Module):
         self.use_fused_linears = _use_fused_linears(args)
         if self.use_fused_linears:
             print_info_once("DeepSeek-V4.1 ViT uses the DeepGEMM fused linears.")
+        self.use_jit_rope = _use_jit_rope()
         # The fused linears read BF16 norm weights, which is what the checkpoint stores.
         norm_weight_dtype = torch.bfloat16 if self.use_fused_linears else torch.float32
         self.blocks = nn.ModuleList(
-            [Block(args, norm_weight_dtype) for _ in range(args.vision_n_layers)]
+            [
+                Block(args, norm_weight_dtype, jit_rope=self.use_jit_rope)
+                for _ in range(args.vision_n_layers)
+            ]
         )
         self.norm = _rms_norm(args.vision_dim, norm_weight_dtype)
 
     def forward(self, patches: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
         x = self.patch_embed(patches)
-        cos, sin = get_vision_cos_sin(n_h, n_w, self.rope_dim, self.rope_theta)
-        cos, sin = cos.to(x.device), sin.to(x.device)
+        rope = self._rope_inputs(n_h, n_w, x.device)
         # Passing the known length avoids device-to-host length discovery per layer.
         metadata = prepare_vision_attention_metadata(
             torch.tensor([0, x.shape[0]], dtype=torch.int32),
@@ -186,16 +221,28 @@ class ViT(nn.Module):
             max_seqlen=x.shape[0],
         )
         if self.use_fused_linears:
-            return self._forward_fused(x, cos, sin, metadata)
+            return self._forward_fused(x, rope, metadata)
         for block in self.blocks:
-            x = block(x, cos, sin, metadata)
+            x = block(x, rope, metadata)
         return self.norm(x)
+
+    def _rope_inputs(
+        self, n_h: int, n_w: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """(cos_sin_cache, positions) for the JIT kernel, else (cos, sin)."""
+        if self.use_jit_rope:
+            cos_sin_cache = get_vision_cos_sin_cache(
+                n_h, n_w, self.rope_dim, self.rope_theta
+            ).to(device)
+            positions = torch.arange(n_h * n_w, dtype=torch.int32, device=device)
+            return cos_sin_cache, positions
+        cos, sin = get_vision_cos_sin(n_h, n_w, self.rope_dim, self.rope_theta)
+        return cos.to(device), sin.to(device)
 
     def _forward_fused(
         self,
         residual: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
+        rope: tuple[torch.Tensor, torch.Tensor],
         metadata: VisionAttentionMetadata,
     ) -> torch.Tensor:
         """Each block's last linear also applies the next norm, ending with ``self.norm``."""
@@ -203,7 +250,7 @@ class ViT(nn.Module):
         last = len(self.blocks) - 1
         for i, block in enumerate(self.blocks):
             next_norm = self.blocks[i + 1].norm1 if i < last else self.norm
-            x = block.forward_fused(x, residual, cos, sin, metadata, next_norm.weight)
+            x = block.forward_fused(x, residual, rope, metadata, next_norm.weight)
         return x
 
 
