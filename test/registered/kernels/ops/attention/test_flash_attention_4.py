@@ -16,6 +16,12 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_with_kvcache,
 )
 from sglang.kernels.ops.attention.flash_attention_v4 import (
+    flash_attn_varlen_func as flash_attn_varlen_func_v4,
+)
+from sglang.kernels.ops.attention.flash_attention_v4 import (
+    flash_attn_varlen_fwd,
+)
+from sglang.kernels.ops.attention.flash_attention_v4 import (
     flash_attn_with_kvcache as flash_attn_with_kvcache_v4,
 )
 from sglang.kernels.ops.attention.flash_attention_v4 import (
@@ -1644,6 +1650,35 @@ def _fp8_kv_reference(inputs, q_lens, window=None, q=None, images=()):
     torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
     "Requires Hopper",
 )
+@pytest.mark.skipif(
+    not is_sm100_or_sm110_supported(), reason="FA4 vision path runs on SM10x"
+)
+@pytest.mark.parametrize("num_heads,head_dim", [(16, 64), (16, 72), (12, 128)])
+def test_flash_attn_varlen_fwd_matches_varlen_func(num_heads, head_dim):
+    """The vision encoders' lean entry computes exactly what the full varlen entry does,
+    on q, k and v that are row-strided views of one packed QKV buffer."""
+    torch.manual_seed(0)
+    seq_lens = [100, 576, 1024]
+    qkv = torch.randn(
+        sum(seq_lens), 3, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    q, k, v = qkv.unbind(1)
+    cu_seqlens = torch.tensor([0, 100, 676, 1700], dtype=torch.int32, device="cuda")
+
+    lean = flash_attn_varlen_fwd(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=1024)
+    full = flash_attn_varlen_func_v4(
+        q,
+        k,
+        v,
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_k=cu_seqlens,
+        max_seqlen_q=1024,
+        max_seqlen_k=1024,
+    )
+
+    assert torch.equal(lean, full)
+
+
 class TestFlashAttention4SM90(CustomTestCase):
     def test_fp8_kv_cache_matches_dequantized_reference(self):
         """bf16 Q against an fp8 e4m3 cache matches fp32 attention on the dequantized cache.
