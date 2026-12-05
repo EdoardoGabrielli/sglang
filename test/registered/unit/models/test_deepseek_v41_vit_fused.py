@@ -146,6 +146,31 @@ class TestDeepseekV41ViTFused(CustomTestCase):
             expected_rows.append(F.unfold(x.unsqueeze(0), r, stride=r)[0].t())
         self.assertTrue(torch.equal(rows, torch.cat(expected_rows)))
 
+    def test_cudnn_attention_matches_fa4(self):
+        """Large packs run FlashInfer's cuDNN prefill, planned per call: two different
+        packs in a row must each match the FA4 tower."""
+        import sglang.srt.models.deepseek_v41_vit as vit_module
+
+        vit, _, _, _ = self._compare(
+            fast_flags={"_use_fused_linears": False},
+            plain_flags={"_use_fused_linears": False},
+        )
+        if vit.cudnn_prefill is None:
+            self.skipTest("the cuDNN prefill is used on SM10x with the FA4 backend")
+        for grids in ([(80, 80), (60, 70)], [(9, 7), (90, 90), (40, 50)]):
+            n = sum(h * w for h, w in grids)
+            self.assertTrue(vit_module._use_cudnn_attention(n))
+            patches = torch.randn(n, 3, 14, 14, device="cuda", dtype=torch.bfloat16)
+            with torch.no_grad():
+                actual = vit(patches, grids).float()
+                with mock.patch.object(
+                    vit_module, "_use_cudnn_attention", return_value=False
+                ):
+                    expected = vit(patches, grids).float()
+            cosine = torch.nn.functional.cosine_similarity(actual, expected, dim=-1)
+            self.assertGreater(cosine.min().item(), 0.9999)
+            torch.testing.assert_close(actual, expected, rtol=5e-2, atol=5e-2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ from sglang.kernels.ops.gemm.deepgemm_fused_linear import fused_linear_supported
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
+    FLASHINFER_WORKSPACE_SIZE_BYTES,
     STRIDED_QKV_BACKENDS,
     VisionAttention,
     VisionAttentionMetadata,
@@ -20,7 +21,11 @@ from sglang.srt.layers.attention.vision import (
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import is_cuda, print_info_once
+from sglang.srt.utils import is_cuda, is_sm100_supported, print_info_once
+
+# Measured on B300 with the whole tower: FA4 is as fast or faster up to about 10000
+# patches per call (any single image), FlashInfer's cuDNN prefill up to 3% faster above.
+_CUDNN_ATTENTION_MIN_PATCHES = 10000
 
 
 def _use_fused_linears(args) -> bool:
@@ -43,6 +48,10 @@ def _use_cuda_kernels() -> bool:
         # On-policy RL must match the trainer's torch rounding bit for bit.
         and get_exec().deterministic.rl_on_policy_target is None
     )
+
+
+def _use_cudnn_attention(num_patches: int) -> bool:
+    return num_patches >= _CUDNN_ATTENTION_MIN_PATCHES
 
 
 def _max_packed_patches() -> int:
@@ -137,6 +146,20 @@ def apply_vision_rotary_inplace(q, k, position_embeddings, x_shape):
     cos_sin_cache, positions = position_embeddings
     apply_rope_inplace(q, k, cos_sin_cache, positions, is_neox=True)
     return q, k
+
+
+class _Fa4OrCudnnAttention(nn.Module):
+    """FA4 for small packs, else FlashInfer's cuDNN prefill as planned by ``ViT.forward``."""
+
+    def __init__(self, fa4: nn.Module, cudnn_prefill):
+        super().__init__()
+        self.fa4 = fa4
+        self.cudnn_prefill = cudnn_prefill
+
+    def forward(self, q, k, v, **kwargs) -> torch.Tensor:
+        if _use_cudnn_attention(q.shape[0]):
+            return self.cudnn_prefill.run(q, k, v)
+        return self.fa4(q, k, v, **kwargs)
 
 
 class Attention(VisionAttention):
@@ -253,7 +276,9 @@ class ViT(nn.Module):
 
     def __init__(self, args):
         super().__init__()
-        self.rope_dim = args.vision_dim // args.vision_n_heads // 2
+        self.num_heads = args.vision_n_heads
+        self.head_dim = args.vision_dim // args.vision_n_heads
+        self.rope_dim = self.head_dim // 2
         self.rope_theta = args.vision_rope_theta
         self.patch_embed = PatchEmbed(args)
         self.use_cuda_kernels = _use_cuda_kernels()
@@ -270,6 +295,30 @@ class ViT(nn.Module):
             ]
         )
         self.norm = _rms_norm(args.vision_dim, norm_weight_dtype)
+        self.cudnn_prefill = self._make_cudnn_prefill()
+
+    def _make_cudnn_prefill(self):
+        """One FlashInfer cuDNN ragged prefill shared by the blocks' FA4 backends, or None."""
+        attn = self.blocks[0].attn
+        if not (
+            self.use_cuda_kernels
+            and is_sm100_supported()
+            and attn.qkv_backend_name == "fa4"
+        ):
+            return None
+        from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper
+
+        workspace = torch.empty(
+            FLASHINFER_WORKSPACE_SIZE_BYTES,
+            dtype=torch.uint8,
+            device=torch.device("cuda", torch.cuda.current_device()),
+        )
+        cudnn_prefill = BatchPrefillWithRaggedKVCacheWrapper(workspace, backend="cudnn")
+        for block in self.blocks:
+            block.attn.qkv_backend = _Fa4OrCudnnAttention(
+                block.attn.qkv_backend, cudnn_prefill
+            )
+        return cudnn_prefill
 
     def forward(
         self, patches: torch.Tensor, grids: list[tuple[int, int]]
@@ -277,18 +326,38 @@ class ViT(nn.Module):
         """Encode the images packed in ``patches``; ``grids`` holds each one's (n_h, n_w)."""
         x = self.patch_embed(patches)
         rope = self._rope_inputs(grids, x.device)
-        seq_lens = [h * w for h, w in grids]
-        # Passing the known length avoids device-to-host length discovery per layer.
-        metadata = prepare_vision_attention_metadata(
-            torch.tensor([0, *itertools.accumulate(seq_lens)], dtype=torch.int32),
-            x.device,
-            max_seqlen=max(seq_lens),
-        )
+        metadata = self._attention_metadata(grids, x.device)
         if self.use_cuda_kernels:
             return self._forward_residual(x, rope, metadata)
         for block in self.blocks:
             x = block(x, rope, metadata)
         return self.norm(x)
+
+    def _attention_metadata(
+        self, grids: list[tuple[int, int]], device: torch.device
+    ) -> VisionAttentionMetadata:
+        """cu_seqlens for the blocks; also plans the cuDNN prefill when this pack uses it."""
+        seq_lens = [h * w for h, w in grids]
+        cu_seqlens = torch.tensor(
+            [0, *itertools.accumulate(seq_lens)], dtype=torch.int32
+        )
+        # Passing the known length avoids device-to-host length discovery per layer.
+        metadata = prepare_vision_attention_metadata(
+            cu_seqlens, device, max_seqlen=max(seq_lens)
+        )
+        if self.cudnn_prefill is not None and _use_cudnn_attention(sum(seq_lens)):
+            self.cudnn_prefill.plan(
+                metadata.cu_seqlens,
+                metadata.cu_seqlens,
+                num_qo_heads=self.num_heads,
+                num_kv_heads=self.num_heads,
+                head_dim_qk=self.head_dim,
+                causal=False,
+                q_data_type=torch.bfloat16,
+                qo_indptr_cpu=cu_seqlens,
+                kv_indptr_cpu=cu_seqlens,
+            )
+        return metadata
 
     def _rope_inputs(
         self, grids: list[tuple[int, int]], device: torch.device
