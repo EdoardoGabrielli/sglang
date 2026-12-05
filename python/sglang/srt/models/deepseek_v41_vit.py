@@ -1,5 +1,6 @@
 """DeepSeek-V4.1 vision tower and aligner."""
 
+import itertools
 from functools import lru_cache
 
 import torch
@@ -43,6 +44,33 @@ def _use_jit_rope() -> bool:
     )
 
 
+def _max_packed_patches() -> int:
+    deterministic = get_exec().deterministic
+    if (
+        deterministic.enable_deterministic_inference
+        or deterministic.rl_on_policy_target is not None
+    ):
+        # GEMM kernel choice depends on the row count, so packing would make an
+        # image's features depend on the other images in its batch.
+        return 0
+    # Arbitrary: about three and a half of the largest images (1024 LLM tokens,
+    # 9216 patches); the MLP's 5632-wide input is then 0.37 GB.
+    return 32768
+
+
+def pack_images(seq_lens: list[int], max_patches: int) -> list[slice]:
+    """Group consecutive images into runs of at most ``max_patches`` patches; an
+    image above the limit runs alone."""
+    packs, start, total = [], 0, 0
+    for i, n in enumerate(seq_lens):
+        if i > start and total + n > max_patches:
+            packs.append(slice(start, i))
+            start, total = i, 0
+        total += n
+    packs.append(slice(start, len(seq_lens)))
+    return packs
+
+
 def _rms_norm(dim: int, weight_dtype: torch.dtype) -> RMSNorm:
     # The CUDA rmsnorm kernels do not take an fp32 weight with a bf16 input.
     return RMSNorm(
@@ -53,21 +81,33 @@ def _rms_norm(dim: int, weight_dtype: torch.dtype) -> RMSNorm:
     )
 
 
-@lru_cache(8)
-def get_vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float):
+@lru_cache(4)
+def get_axis_cos_sin(size: int, dim: int, theta: float, device: torch.device):
+    """[size, dim] float32: cos then sin of one grid axis's dim // 2 frequencies."""
     inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
-    hpos = torch.arange(n_h).unsqueeze(1).expand(n_h, n_w)
-    wpos = torch.arange(n_w).unsqueeze(0).expand(n_h, n_w)
-    freqs = torch.stack([hpos, wpos], dim=-1).reshape(-1, 2, 1).float() * inv_freq
-    freqs = freqs.flatten(1)
-    return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
+    freqs = torch.arange(size).unsqueeze(1).float() * inv_freq
+    return torch.cat([freqs.cos(), freqs.sin()], dim=-1).to(device)
 
 
-@lru_cache(8)
-def get_vision_cos_sin_cache(n_h: int, n_w: int, dim: int, theta: float):
-    """[n_h * n_w, 2 * dim] float32, cos then sin: the layout `apply_rope_inplace` reads."""
-    cos, sin = get_vision_cos_sin(n_h, n_w, dim, theta)
-    return torch.cat([cos, sin], dim=-1).squeeze(1)
+def get_vision_cos_sin_cache(
+    grids: list[tuple[int, int]], dim: int, theta: float, device
+):
+    """[sum(n_h * n_w), 2 * dim] float32 for the images' patches in raster order:
+    (cos_h, cos_w, sin_h, sin_w), each dim // 2 wide; `apply_rope_inplace` reads cos then sin.
+    """
+    # A power of two keeps the cached table count small across image sizes.
+    size = 1 << (max(max(grid) for grid in grids) - 1).bit_length()
+    table = get_axis_cos_sin(size, dim, theta, device)
+    hw = torch.cat(
+        [
+            torch.stack(torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij"))
+            .flatten(1)
+            .t()
+            for h, w in grids
+        ]
+    ).to(device, non_blocking=True)
+    n = hw.shape[0]
+    return table[hw].view(n, 2, 2, dim // 2).transpose(1, 2).reshape(n, 2 * dim)
 
 
 def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -190,7 +230,7 @@ class Block(nn.Module):
 
 
 class ViT(nn.Module):
-    """DeepSeek ViT: full bidirectional attention over one image with 2D RoPE."""
+    """DeepSeek ViT: full bidirectional attention within each image, with 2D RoPE."""
 
     def __init__(self, args):
         super().__init__()
@@ -201,6 +241,7 @@ class ViT(nn.Module):
         if self.use_fused_linears:
             print_info_once("DeepSeek-V4.1 ViT uses the DeepGEMM fused linears.")
         self.use_jit_rope = _use_jit_rope()
+        self.max_packed_patches = _max_packed_patches()
         # The fused linears read BF16 norm weights, which is what the checkpoint stores.
         norm_weight_dtype = torch.bfloat16 if self.use_fused_linears else torch.float32
         self.blocks = nn.ModuleList(
@@ -211,14 +252,18 @@ class ViT(nn.Module):
         )
         self.norm = _rms_norm(args.vision_dim, norm_weight_dtype)
 
-    def forward(self, patches: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
+    def forward(
+        self, patches: torch.Tensor, grids: list[tuple[int, int]]
+    ) -> torch.Tensor:
+        """Encode the images packed in ``patches``; ``grids`` holds each one's (n_h, n_w)."""
         x = self.patch_embed(patches)
-        rope = self._rope_inputs(n_h, n_w, x.device)
+        rope = self._rope_inputs(grids, x.device)
+        seq_lens = [h * w for h, w in grids]
         # Passing the known length avoids device-to-host length discovery per layer.
         metadata = prepare_vision_attention_metadata(
-            torch.tensor([0, x.shape[0]], dtype=torch.int32),
+            torch.tensor([0, *itertools.accumulate(seq_lens)], dtype=torch.int32),
             x.device,
-            max_seqlen=x.shape[0],
+            max_seqlen=max(seq_lens),
         )
         if self.use_fused_linears:
             return self._forward_fused(x, rope, metadata)
@@ -227,17 +272,19 @@ class ViT(nn.Module):
         return self.norm(x)
 
     def _rope_inputs(
-        self, n_h: int, n_w: int, device: torch.device
+        self, grids: list[tuple[int, int]], device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """(cos_sin_cache, positions) for the JIT kernel, else (cos, sin)."""
+        cos_sin_cache = get_vision_cos_sin_cache(
+            grids, self.rope_dim, self.rope_theta, device
+        )
         if self.use_jit_rope:
-            cos_sin_cache = get_vision_cos_sin_cache(
-                n_h, n_w, self.rope_dim, self.rope_theta
-            ).to(device)
-            positions = torch.arange(n_h * n_w, dtype=torch.int32, device=device)
+            positions = torch.arange(
+                cos_sin_cache.shape[0], dtype=torch.int32, device=device
+            )
             return cos_sin_cache, positions
-        cos, sin = get_vision_cos_sin(n_h, n_w, self.rope_dim, self.rope_theta)
-        return cos.to(device), sin.to(device)
+        cos, sin = cos_sin_cache.unsqueeze(1).chunk(2, dim=-1)
+        return cos, sin
 
     def _forward_fused(
         self,
@@ -262,9 +309,29 @@ class Aligner(nn.Module):
         self.w1 = nn.Linear(in_dim, args.dim)
         self.w2 = nn.Linear(args.dim, args.dim)
 
-    def forward(self, x: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, grids: list[tuple[int, int]]) -> torch.Tensor:
+        """Map packed ViT outputs to one row per r x r patch block, image after image."""
+        return self.w2(F.gelu(self.w1(self._downsample(x, grids))))
+
+    def _downsample(
+        self, x: torch.Tensor, grids: list[tuple[int, int]]
+    ) -> torch.Tensor:
+        """Zero-pad each grid to multiples of r and concatenate each block's patches
+        channel-major (F.unfold's order), into a contiguous buffer: the GEMM falls back to
+        an unaligned kernel on a transposed unfold whose row count is not a multiple of 8.
+        """
         r = self.downsample_ratio
-        x = x.view(n_h, n_w, -1).permute(2, 0, 1)
-        x = F.pad(x, (0, -n_w % r, 0, -n_h % r))
-        x = F.unfold(x.unsqueeze(0), r, stride=r).squeeze(0).transpose(0, 1)
-        return self.w2(F.gelu(self.w1(x)))
+        blocks = [(-(-h // r), -(-w // r)) for h, w in grids]
+        rows = x.new_empty(sum(bh * bw for bh, bw in blocks), x.shape[-1] * r * r)
+        offset = 0
+        for (h, w), (bh, bw), image in zip(
+            grids, blocks, x.split([h * w for h, w in grids])
+        ):
+            image = image.view(h, w, -1)
+            if h % r or w % r:
+                image = F.pad(image, (0, 0, 0, -w % r, 0, -h % r))
+            rows[offset : offset + bh * bw].view(bh, bw, -1, r, r).copy_(
+                image.view(bh, r, bw, r, -1).permute(0, 2, 4, 1, 3)
+            )
+            offset += bh * bw
+        return rows
